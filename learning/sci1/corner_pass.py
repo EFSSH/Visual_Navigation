@@ -75,6 +75,11 @@ class CornerScenario:
     person_speed_sigma: float = 0.3
     person_speed_max: float = 1.8
     person_lateral: float = 0.1          # initial offset spread around the centreline
+    person_lag: Tuple[float, float] = (0.0, 0.0)   # extra arrival delay of the worker, s
+    # (a negative lower bound lets the worker arrive before the nominal start, so a
+    # fixed window independent of the robot's action gives per-pass Poisson arrivals)
+    swing: float = 0.0                   # swing-wide turn: approach this far from the inner side, m
+    collide: bool = False                # on contact (gap <= 0) robot and worker both stop
     attentive_share: float = 0.5
     react_range_attentive: float = 3.0
     react_range_inattentive: Tuple[float, float] = (0.6, 1.2)
@@ -152,13 +157,19 @@ class Polyline:
 
 
 def robot_path(scn, lead=20.0, arc_segments=12):
-    """Inner-side path; arc length 0 is the start of the turn."""
+    """Inner-side path; arc length 0 is the start of the turn.
+
+    With ``swing`` > 0 the robot approaches ``swing`` metres further from the inner
+    wall and turns on a wider arc (radius turn_radius + swing) that ends on the same
+    inner-side line of the vertical leg, so it sees into the side leg earlier.
+    """
     u = scn.half_width - scn.robot_radius - scn.robot_inner_margin
-    r = scn.turn_radius
-    centre = np.array([-u - r, u + r])
+    s = float(np.clip(scn.swing, 0.0, 2 * u))
+    r = scn.turn_radius + s
+    centre = np.array([-u - r, u - s + r])
     angles = np.linspace(-np.pi / 2, 0.0, arc_segments + 1)
     arc = centre + r * np.stack([np.cos(angles), np.sin(angles)], -1)
-    pts = np.vstack([[arc[0, 0] - lead, u], arc, [-u, arc[-1, 1] + lead]])
+    pts = np.vstack([[arc[0, 0] - lead, u - s], arc, [-u, arc[-1, 1] + lead]])
     return Polyline(pts), lead
 
 
@@ -219,7 +230,21 @@ def simulate(scn, action, n, seed, trajectories=False):
     ppath, p_lead = person_path()
     dt, steps = scn.dt, scn.steps
     period = max(1, int(round(1.0 / (scn.rate_hz * dt))))
-    target = ACTION_SPEEDS[action]
+    # action: a mode name (one speed cap for the whole pass), or a two-stage tuple
+    # (entry mode, exit mode, switch) where the cap changes once the robot's arc length
+    # passes ``switch`` metres relative to the start of the turn.
+    # (entry, exit, switch, pause): additionally stop for ``pause`` seconds at the
+    # switch point (pause-and-look) before continuing at the exit cap.
+    pause = 0.0
+    if isinstance(action, str):
+        cap1 = cap2 = ACTION_SPEEDS[action]
+        switch = np.inf
+    else:
+        a1, a2, switch = action[:3]
+        pause = action[3] if len(action) > 3 else 0.0
+        cap1, cap2 = ACTION_SPEEDS[a1], ACTION_SPEEDS[a2]
+    target = cap1
+    t_cross = np.full(n, np.inf)
 
     r_s = r_lead - rng.uniform(*scn.robot_start, n)
     p_s = p_lead - rng.uniform(*scn.person_start, n)
@@ -231,11 +256,16 @@ def simulate(scn, action, n, seed, trajectories=False):
                            rng.uniform(*scn.react_range_inattentive, n))
     offset = rng.uniform(-scn.person_lateral, scn.person_lateral, n)
     det_u = rng.uniform(size=(n, steps + 1))
+    if scn.person_lag != (0.0, 0.0):
+        # Worker arrives later by a random lag (starts further up the side leg), so
+        # slower passes also meet workers who appear during the later part of the pass.
+        p_s = p_s - rng.uniform(*scn.person_lag, n) * p_pref
 
     v = np.full(n, target)
     p_v = p_pref.copy()
     react_at = np.full(n, np.inf)
     braking = np.zeros(n, bool)
+    collided = np.zeros(n, bool)
     last_det = np.full(n, -np.inf)
     track_pos = np.full((n, 2), np.nan)
     track_t = np.full(n, -np.inf)                  # image time of track_pos
@@ -246,6 +276,8 @@ def simulate(scn, action, n, seed, trajectories=False):
     heading = np.zeros((n, steps + 1))
     p_rad = np.zeros((n, steps + 1))
     speed = np.zeros((n, steps + 1))
+    arc_pos = np.zeros((n, steps + 1))             # robot arc length relative to the turn start
+    cap = np.zeros((n, steps + 1))                 # commanded speed cap per step
     brake_log = np.zeros((n, steps + 1), bool)
     det_frames = np.zeros((n, steps + 1), bool)    # confirmed images, at image time
     eff_frames = np.zeros((n, steps + 1), bool)    # same, at the time they become usable
@@ -265,6 +297,9 @@ def simulate(scn, action, n, seed, trajectories=False):
         prog = np.clip(offset / scn.side_offset, 0.0, 1.0)
         rad = scn.person_radius_walk + (scn.person_radius_side - scn.person_radius_walk) * prog
         robot[:, k], person[:, k], heading[:, k], p_rad[:, k], speed[:, k] = rp, pp, hdg, rad, v
+        arc_pos[:, k] = r_s - r_lead
+        if scn.collide:
+            collided |= np.linalg.norm(pp - rp, axis=-1) - scn.robot_radius - rad <= 0.0
 
         # Camera frame and track.
         if k % period == 0:
@@ -309,9 +344,18 @@ def simulate(scn, action, n, seed, trajectories=False):
         brake_log[:, k] = braking
         if k == steps:
             break
+        past = r_s - r_lead >= switch
+        if pause > 0:
+            t_cross = np.where(past & np.isinf(t_cross), t, t_cross)
+            target = np.where(past, np.where(t < t_cross + pause, 0.0, cap2), cap1)
+        else:
+            target = np.where(past, cap2, cap1)
+        cap[:, k] = target
         dv_up = scn.robot_accel * dt
         v = np.where(braking, np.maximum(v - scn.brake_decel * dt, 0.0),
                      v + np.clip(target - v, -dv_up, dv_up))
+        if scn.collide:
+            v = np.where(collided, 0.0, v)
         r_s = r_s + v * dt
 
         # Worker reaction: sees the robot (line of sight, centre to centre) within range.
@@ -323,6 +367,8 @@ def simulate(scn, action, n, seed, trajectories=False):
                           offset)
         p_goal = np.where(reacting, scn.react_speed_factor * p_pref, p_pref)
         p_v = p_v + np.clip(p_goal - p_v, -1.5 * dt, 1.5 * dt)
+        if scn.collide:
+            p_v = np.where(collided, 0.0, p_v)
         p_s = p_s + p_v * dt
 
     logged = track_frames(det_frames, period)
@@ -357,7 +403,11 @@ def simulate(scn, action, n, seed, trajectories=False):
     late = encounter & ~in_time
     moving_at_contact = np.where(first_contact >= 0, speed[idx, np.maximum(first_contact, 0)] > 0.05,
                                  False)
+    nm = near_step & moving
+    nm_first = np.where(nm.any(1), nm.argmax(1), 0)
+    arc_at_near = np.where(nm.any(1), arc_pos[idx, nm_first], np.nan)
     return {
+        'near_moving_arc': arc_at_near,     # robot position (m from turn start) at the first close call
         'contact': contact_step.any(1),
         'contact_logged': (contact_step & logged).any(1),
         'contact_moving': moving_at_contact,
@@ -376,13 +426,15 @@ def simulate(scn, action, n, seed, trajectories=False):
         'ever_logged': ever_logged,
         'closest_logged': logged[idx, closest],
         'gap_true': gap.min(1),
+        'gap_moving': np.where(moving, gap, np.inf).min(1),
+        'gap_logged_moving': np.where(moving & logged, gap, np.inf).min(1),
         'gap_logged': np.where(logged, gap, np.inf).min(1),
         'warning_s': np.where((first_contact >= 0) & (first_logged >= 0)
                               & (first_logged <= first_contact),
                               (first_contact - first_logged) * dt, np.nan),
         'attentive': attentive,
         **({'robot': robot, 'person': person, 'heading': heading, 'radius': p_rad,
-            'speed': speed, 'logged': logged, 'gap': gap, 'braking': brake_log}
+            'speed': speed, 'cap': cap, 'logged': logged, 'gap': gap, 'braking': brake_log}
            if trajectories else {}),
     }
 

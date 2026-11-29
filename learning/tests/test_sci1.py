@@ -576,3 +576,64 @@ def test_sample_size_design_rule():
     # First N reaching 80 % for risk 5 is 549; a riskier route needs more checks.
     assert first_n(5.0, 0.8, 284.0, 10.0, 0.05) == 549
     assert first_n(6.0, 0.8, 284.0, 10.0, 0.05) > 549
+
+
+def test_corner_pass_swing_path_geometry():
+    from dataclasses import replace
+    from sci1.corner_pass import CornerScenario, robot_path
+    scn = CornerScenario()
+    p0, _ = robot_path(scn)
+    p1, _ = robot_path(replace(scn, swing=0.1))
+    u = scn.half_width - scn.robot_radius - scn.robot_inner_margin
+    assert np.allclose(p0.points[0, 1], u) and np.allclose(p1.points[0, 1], u - 0.1)
+    assert np.allclose(p1.points[-1, 0], -u)          # still ends on the inner line of the side leg
+    corner = np.array([-scn.half_width, scn.half_width])
+    for p in (p0, p1):
+        pts = np.stack([p.point(s) for s in np.linspace(15, 25, 400)])
+        assert np.linalg.norm(pts - corner, axis=1).min() >= scn.robot_radius + scn.robot_inner_margin - 1e-6
+
+
+def test_corner_pass_collide_stops_overlap():
+    from dataclasses import replace
+    from sci1.corner_pass import CornerScenario, simulate
+    scn = replace(CornerScenario(), attentive_share=0.0, react_range_inattentive=(0.1, 0.2))
+    free = simulate(scn, 'go', 400, 3)
+    hit = simulate(replace(scn, collide=True), 'go', 400, 3)
+    assert free['gap_true'].min() < -0.05
+    assert hit['gap_true'].min() > -0.12              # at most one step of overlap
+    # without collisions a worker can pass through a stopped robot that then restarts
+    # inside them; with collisions those spurious close calls disappear, none are added
+    assert not (hit['near_moving'] & ~free['near_moving']).any()
+
+
+def test_corner_pass_negative_lag_and_close_call_position():
+    from dataclasses import replace
+    from sci1.corner_pass import CornerScenario, simulate
+    o = simulate(replace(CornerScenario(), person_lag=(-4.0, 6.0)), 'go', 300, 5)
+    arc = o['near_moving_arc']
+    assert np.array_equal(np.isfinite(arc), o['near_moving'])
+
+
+def test_fov_check_runs_and_vertical_fov_raises_detection():
+    from sci1.fov_check import CAMS, check
+    narrow = check(CAMS['ring4 87 (v58)'], 'go', 600, 11)
+    wide = check(CAMS['ring4 87 v90'], 'go', 600, 11)
+    assert 0.0 <= narrow['d'] <= 1.0 and wide['d'] > narrow['d']
+
+
+def test_region_sweep_decide_perfect_log_matches_verified_and_undercount_misleads():
+    import numpy as np
+    from sci1.corner_patrol import platform
+    from sci1.corner_route import STOP_SECONDS
+    from sci1.region_sweep import decide
+    from sci1.two_stage import F
+    E0 = platform(160, 0.006, 0.8, 7)
+    ctype = (np.random.default_rng(8).random(160) >= 0.35).astype(int)
+    T = np.array([12.0, 8.0])                       # slow-but-safe, fast-but-risky
+    c = 16.0 / (6 + T[0])
+    Wsum = E0.sum() * c
+    h = np.array([[0.3 * F / Wsum, 3 * F / Wsum]] * 2)
+    same = decide(h, h, T, E0, ctype, 3000, 160 * STOP_SECONDS)
+    assert same['log_action'] == same['verified_action'] == 0 and same['log_false_cert'] == 0.0
+    low = decide(h, 0.25 * h, T, E0, ctype, 3000, 160 * STOP_SECONDS)   # log sees a quarter
+    assert low['log_action'] == 1 and low['log_risk'] > F and low['log_false_cert'] > 0.5
