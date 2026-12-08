@@ -637,3 +637,104 @@ def test_region_sweep_decide_perfect_log_matches_verified_and_undercount_mislead
     assert same['log_action'] == same['verified_action'] == 0 and same['log_false_cert'] == 0.0
     low = decide(h, 0.25 * h, T, E0, ctype, 3000, 160 * STOP_SECONDS)   # log sees a quarter
     assert low['log_action'] == 1 and low['log_risk'] > F and low['log_false_cert'] > 0.5
+
+
+def test_phantom_reachability_slows_at_apex_and_recovers_in_side_leg():
+    import dataclasses
+    import numpy as np
+    from sci1.corner_pass import CornerScenario, simulate
+    s = CornerScenario(phantom_speed=1.0, person_lag=(1e4, 1e4), steps=900, robot_start=(4.5, 4.5))
+    o = simulate(s, 'go', 1, 0, trajectories=True)
+    arc, sp = o['arc'][0], o['speed'][0]
+    v = lambda a: float(np.interp(a, arc, sp))
+    assert v(-2.5) > 0.8 and v(0.0) <= s.phantom_min + 0.02 and v(1.2) > 0.6
+    t_go = (simulate(dataclasses.replace(s, phantom_speed=0.0), 'go', 1, 0, trajectories=True)['arc'][0] < 1.0).sum()
+    assert (arc < 1.0).sum() > 2 * t_go
+
+
+def test_decision_pipeline_baselines_run_and_undercounting_log_misleads():
+    import numpy as np
+    from sci1.corner_pass import CornerScenario
+    from sci1.decision_uniform import LABS, Sampler, pipeline
+    from sci1.two_stage import Eval2, World2, build_actions, free_seconds
+    from sci1.two_stage_select import ZONE16
+    acts = [x for x in build_actions() if x[4] == 0]
+    T = np.array([free_seconds(x, CornerScenario().robot_accel) for x in acts])
+    rng = np.random.default_rng(0)
+    nT, nA, P = 2, len(acts), 4000
+    h = np.linspace(0.004, 0.0004, nA)[None, :, None] * np.ones((nT, 1, 1))   # fast actions riskier
+    y = rng.random((nT, nA, P)) < h
+    pool = dict(near=y, near_log=y & (rng.random(y.shape) < 0.4), enc=np.ones_like(y),
+                lost=np.zeros(y.shape, np.float32))
+    w = World2(acts, T, 7, ZONE16['lag'])
+    q = y.mean(-1).reshape(-1)
+    ev = Eval2(w, q, np.zeros(nT * nA))
+    fb_t, _ = ev.fallback()
+    smp = Sampler(pool, rng)
+    r = pipeline(w, ev, smp, 1000, list(range(nA)), fb_t, rng, 1000, 1.0, d_cal=0.8, ppi_ratio=2)
+    assert set(LABS) <= set(r) and all(isinstance(r[k]['approved'], bool) for k in LABS)
+    assert r['d_cal'] == 0.8 and 0.2 < r['d_dev'] < 0.7
+    # false logs at a rate comparable to the close-call rate inflate the apparent detection rate
+    r2 = pipeline(w, ev, Sampler(pool, rng, false_log=0.001), 1000, list(range(nA)), fb_t, rng, 1000, 1.0, 0.8, 2)
+    assert r2['d_dev'] > r['d_dev'] + 0.2
+
+
+def test_corner_pass_tracked_closing_speed_brakes_earlier_for_fast_workers():
+    from dataclasses import replace
+    from sci1 import v10
+    from sci1.corner_pass import simulate
+    # time-window encounters (incl. corridor meets, where the worker is seen from far): the
+    # mechanism shows there; inside the +-3 m spatial window it makes no difference
+    e = {k: v for k, v in v10.B2W_MAIN.items() if k not in ('hazard', 'closing_tracked', 'meet_window')}
+    scn = v10.scenario('front_120_h0.5', 'gz+extrap|ireact2', 'A', **e)
+    go = dict(v10.actions())['go']
+    fixed = simulate(scn, go, 1500, 123)
+    tracked = simulate(replace(scn, closing_tracked=True), go, 1500, 123)
+    # assuming a 1.0 m/s approach brakes late for fast oncoming workers; the tracked speed
+    # brakes earlier, so clearly fewer close calls (same random draws)
+    assert tracked['near'].sum() < 0.9 * fixed['near'].sum()
+    assert not (tracked['near'] & ~fixed['near']).sum() > 0.2 * tracked['near'].sum()
+
+
+def test_v11_conflict_threshold_and_exact_size():
+    from scipy.stats import binom
+    from sci1.abc_compare import exact_upper
+    from sci1.v11_conflict import sc_threshold, _seq_pass
+    from sci1.v10_main import seq_thresholds
+    from sci1.two_stage import F
+    Z = 160.0                      # annual conflicts; budget F per year -> p0 = F / Z
+    for n in (50, 100, 150, 300):
+        c = sc_threshold(n, Z)
+        if c >= 0:
+            assert Z * exact_upper(c, n) <= F < Z * exact_upper(c + 1, n)
+            # exact size: at the boundary rate the approval probability is <= delta
+            assert binom.cdf(c, n, F / Z) <= 0.05 + 1e-12
+        c1, c2 = seq_thresholds(n, 2 * n, F / Z, 0.05, 0.025)
+        assert _seq_pass(c1, c2, n, F / Z) <= 0.05 + 1e-9
+        # power increases as the true rate drops below the boundary
+        assert _seq_pass(c1, c2, n, 0.5 * F / Z) >= _seq_pass(c1, c2, n, F / Z)
+
+
+def test_corner_pass_meet_window_places_worker_at_the_drawn_position():
+    import numpy as np
+    from sci1 import v10
+    from sci1.corner_pass import simulate
+    e = {k: v for k, v in v10.B2W_MAIN.items() if k != 'hazard'}
+    scn = v10.scenario('front_120_h0.5', 'gz+extrap|ireact2', 'B', **e)
+    hw = scn.width / 2
+    for act in ('go', 'crawl'):
+        o = simulate(scn, dict(v10.actions())[act], 300, 9, trajectories=True)
+        s = o['meet_s']
+        assert np.all((s >= v10.MEET[0]) & (s <= v10.MEET[1]))
+        R, P = o['robot'], o['person']
+        k = np.argmax(R[:, :, 0] >= -hw, axis=1)
+        pw = P[np.arange(len(R)), k]
+        real = np.where(pw[:, 1] > hw, pw[:, 1] - hw, np.where(pw[:, 0] < -hw, pw[:, 0] + hw, 0.0))
+        # s is nominal: the worker may be held up (reacting to the robot's nose) or the robot may brake
+        # before the mouth; passes where neither happens land exactly
+        # (s is measured along the worker's path from the side-leg mouth; compare where he is still
+        # up the side leg, s > 0)
+        up = s > 0
+        assert np.min(np.abs(real[up] - s[up])) < 0.01   # undisturbed passes land exactly
+    # exposure: 250 per metre of s and year over the platform
+    assert v10.exposure_total('front_120_h0.5', 'gz+extrap|ireact2', v10.B2W_MAIN) == 500.0

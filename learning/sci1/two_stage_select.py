@@ -52,9 +52,14 @@ CACHE = os.path.expanduser('~/sci1_runs/two_stage_cache/episodes')
 BEH = {'A': A_FACTORS['late'], 'B': B_TRUTH}
 
 
+ZONE16 = dict(lag=16.0, zone=(-3.0, 1.5))   # v9 corrected model (region_sweep): side-leg arrivals, corner zone
+
+
 def _chunk(args):
-    camera, variant, seed, acts, T, lag = args
-    key = json.dumps([camera, variant, seed, [x[0] for x in acts], lag, STEPS, CHUNK])
+    camera, variant, seed, acts, T, lag = args[:6]
+    model = args[6] if len(args) > 6 else 'v8'
+    key = [camera, variant, seed, [x[0] for x in acts], lag, STEPS, CHUNK] + ([model] if model != 'v8' else [])
+    key = json.dumps(key)
     path = os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest()[:16] + '.npz')
     if os.path.exists(path):
         return path
@@ -64,23 +69,43 @@ def _chunk(args):
     near_log = np.zeros_like(near)
     enc = np.zeros_like(near)
     lost = np.zeros((len(TYPES), nA, CHUNK), np.float32)
+    vname, *mods = variant.split('|')       # e.g. 'ideal+extrap|react1.5': simulator with mismatched workers
     for i, t in enumerate(TYPES):
-        base = CornerScenario(cameras=CAMERA_CONFIGS[camera], steps=STEPS, **BEH[t], **VARIANTS[variant])
+        beh = dict(BEH[t])
+        for m in mods:
+            if m.startswith('react'):        # workers react from x times farther (same random draws)
+                x = float(m[5:])
+                lo, hi = beh.get('react_range_inattentive', CornerScenario.react_range_inattentive)
+                beh['react_range_inattentive'] = (lo * x, hi * x)
+                beh['react_range_attentive'] = CornerScenario.react_range_attentive * x
+            else:
+                raise ValueError(f'unknown variant modifier {m}')
+        base = CornerScenario(cameras=CAMERA_CONFIGS[camera], steps=STEPS, **beh, **VARIANTS[vname])
         for j, act in enumerate(acts):
-            scn = dataclasses.replace(base, person_lag=(0.0, max(0.0, T[j] - T[0])) if lag else (0.0, 0.0))
+            if model == 'zone16':
+                scn = dataclasses.replace(base, person_lag=(0.0, ZONE16['lag']), collide=True)
+            else:
+                scn = dataclasses.replace(base, person_lag=(0.0, max(0.0, T[j] - T[0])) if lag else (0.0, 0.0))
             o = simulate(scn, sim_action(scn, act), CHUNK, seed + 7919 * i, trajectories=True)  # same seed for all actions
-            near[i, j], near_log[i, j], enc[i, j] = o['near_moving'], o['near_moving_logged'], o['encounter']
             cap, spd = o['cap'][:, :-1], o['speed'][:, :-1]
             behind = (np.where(cap > 0, 1.0 - spd / np.maximum(cap, 1e-9), 0.0) * scn.dt).sum(1)
             lost[i, j] = behind - restart_loss(act, scn.robot_accel)
+            if model == 'zone16':          # every arrival is a trial; only corner-zone close calls count
+                arc = o['near_moving_arc']
+                z = np.isfinite(arc) & (arc >= ZONE16['zone'][0]) & (arc <= ZONE16['zone'][1])
+                near[i, j], near_log[i, j] = o['near_moving'] & z, o['near_moving_logged'] & z
+                enc[i, j] = True
+                lost[i, j] = np.where(o['encounter'], lost[i, j], 0.0)
+            else:
+                near[i, j], near_log[i, j], enc[i, j] = o['near_moving'], o['near_moving_logged'], o['encounter']
     os.makedirs(CACHE, exist_ok=True)
     np.savez_compressed(path, near=near, near_log=near_log, enc=enc, lost=lost)
     return path
 
 
-def load_pool(camera, variant, seeds, acts, T, lag, jobs):
+def load_pool(camera, variant, seeds, acts, T, lag, jobs, model='v8'):
     with Pool(jobs) as p:
-        paths = p.map(_chunk, [(camera, variant, s, acts, T, lag) for s in seeds])
+        paths = p.map(_chunk, [(camera, variant, s, acts, T, lag, model) for s in seeds])
     zs = [np.load(pth) for pth in paths]
     return {k: np.concatenate([z[k] for z in zs], axis=2) for k in ('near', 'near_log', 'enc', 'lost')}
 

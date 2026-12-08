@@ -158,11 +158,21 @@ def _pools(camera, variant, n, seed, acts, T, width, behaviours, lag):
 class World2:
     """160 corners, types A/B and per-corner exposure as in corner_route6.World."""
 
-    def __init__(self, acts, T, seed):
+    def __init__(self, acts, T, seed, arrival_lag=None, total=None):
+        """arrival_lag None: v8 exposure (encounters grow with the pass time). arrival_lag L
+        (v9 model 'zone16'): per-pass arrivals in a window L the same for every action, so
+        exposure E0 * L / (WINDOW + T_0) does not depend on the action."""
         self.acts, self.T = acts, np.asarray(T)
         self.A = len(acts)
         E0 = platform(160, 0.006, 0.8, seed)
-        self.E = E0[:, None] * ((WINDOW + self.T) / (WINDOW + self.T[0]))[None, :]
+        if arrival_lag is None:
+            self.E = E0[:, None] * ((WINDOW + self.T) / (WINDOW + self.T[0]))[None, :]
+        else:
+            self.E = np.repeat(E0[:, None] * arrival_lag / (WINDOW + self.T[0]), self.A, axis=1)
+        if total is not None:
+            # platform calibration: annual encounters in scope summed over corners (per-corner shares
+            # keep the lognormal spread)
+            self.E = self.E * (total / self.E[:, 0].sum())
         self.ctype = (np.random.default_rng(seed + 1).random(160) >= 0.35).astype(int)
         self.K = 160
 
